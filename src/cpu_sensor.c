@@ -53,7 +53,7 @@ int main(void)
             return 1;
         }
 
-        sleep(1);
+        sleep(10);
     }
     close(fd);
     return 0;

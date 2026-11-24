@@ -61,7 +61,7 @@ int main(void)
 
 
       
-        sleep(1);
+        sleep(30);
     }
     return 0;
 }
