@@ -200,8 +200,7 @@ void teardown(SysmonContext *ctx)
     pthread_mutex_destroy(&cpu_mutex);
     pthread_mutex_destroy(&proc_mutex);
 }
-
-int init(SysmonContext *ctx)
+int setup_signals(void)
 {
     struct sigaction sa = {0};
 
@@ -209,12 +208,20 @@ int init(SysmonContext *ctx)
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
 
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    
+    if (sigaction(SIGINT, &sa, NULL) == -1) {
+        perror("sigaction SIGINT");
+        return 1;
+    }
 
+    if (sigaction(SIGTERM, &sa, NULL) == -1) {
+        perror("sigaction SIGTERM");
+        return 1;
+    }
 
-
+    return 0;
+}
+int create_ipc(SysmonContext *ctx)
+{
     if (pipe(ctx->mem_pipe) == -1) {
         perror("pipe");
         return 1;
@@ -240,9 +247,10 @@ int init(SysmonContext *ctx)
         return 1;
     }
 
-   
-
-   
+    return 0;
+}
+int start_mem_sensor(SysmonContext *ctx)
+{
     mem_pid = fork();
 
     if (mem_pid < 0) {
@@ -255,7 +263,7 @@ int init(SysmonContext *ctx)
 
         char fd_str[20];
         snprintf(fd_str, sizeof(fd_str), "%d",
-                ctx->mem_pipe[1]);
+                 ctx->mem_pipe[1]);
 
         char *args[] = {"mem_sensor", fd_str, NULL};
 
@@ -265,10 +273,14 @@ int init(SysmonContext *ctx)
         perror("execve mem_sensor");
         _exit(1);
     }
+
     close(ctx->mem_pipe[1]);
     ctx->mem_pipe[1] = -1;
 
-    
+    return 0;
+}
+int start_cpu_sensor(SysmonContext *ctx)
+{
     cpu_pid = fork();
 
     if (cpu_pid < 0) {
@@ -288,7 +300,10 @@ int init(SysmonContext *ctx)
         _exit(1);
     }
 
-    
+    return 0;
+}
+int start_proc_sensor(SysmonContext *ctx)
+{
     proc_pid = fork();
 
     if (proc_pid < 0) {
@@ -307,6 +322,11 @@ int init(SysmonContext *ctx)
         perror("execve proc_sensor");
         _exit(1);
     }
+
+    return 0;
+}
+int open_fifos(SysmonContext *ctx)
+{
     ctx->cpu_fd = open(CPU_FIFO_PATH, O_RDONLY);
 
     if (ctx->cpu_fd == -1) {
@@ -320,7 +340,11 @@ int init(SysmonContext *ctx)
         perror("open PROC FIFO");
         return 1;
     }
-   
+
+    return 0;
+}
+void setup_sensor_args(SysmonContext *ctx)
+{
     ctx->mem_args = (SensorArgs){
         ctx->mem_pipe[0],
         &mem_data,
@@ -344,7 +368,9 @@ int init(SysmonContext *ctx)
         "processes",
         &proc_mutex
     };
-
+}
+int start_threads(SysmonContext *ctx)
+{
     sigset_t mask, oldmask;
 
     sigemptyset(&mask);
@@ -377,6 +403,29 @@ int init(SysmonContext *ctx)
         fprintf(stderr, "Failed to create sensor threads\n");
         return 1;
     }
+
+    return 0;
+}
+
+
+int init(SysmonContext *ctx)
+{
+    if (setup_signals() != 0)
+        return 1;
+
+     if (create_ipc(ctx) != 0)
+        return 1;
+    if (start_mem_sensor(ctx) != 0)
+        return 1;
+    if (start_cpu_sensor(ctx) != 0)
+        return 1;
+    if (start_proc_sensor(ctx) != 0)
+        return 1;
+    if (open_fifos(ctx) != 0)
+        return 1;
+    setup_sensor_args(ctx);
+    if (start_threads(ctx) != 0)
+        return 1;
 
     return 0;
 }
