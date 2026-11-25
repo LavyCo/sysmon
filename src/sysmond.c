@@ -10,9 +10,6 @@
 #include <pthread.h>
 #include <string.h>
 
-
-
-
 pid_t mem_pid, cpu_pid, proc_pid;
 
 volatile sig_atomic_t running = 1;

@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -Wall -g -Iinc
+CFLAGS = -Wall -Wextra -Werror -g -Iinc
 
 TARGETS = bin/sysmond bin/cpu_sensor bin/mem_sensor bin/proc_sensor
 
