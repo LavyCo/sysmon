@@ -1,16 +1,32 @@
 #include <stdio.h>
-#include <stdlib.h>
+#include <mqueue.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sysmon_ipc.h>
 
-int main(int argc, char *argv[])
-{
-    int fd = STDOUT_FILENO;
+volatile sig_atomic_t running = 1;
 
-    if (argc > 1) {
-        fd = atoi(argv[1]);
+void stop_handler(int sig)
+{
+    (void)sig;
+    running = 0;
+}
+
+int main(void)
+{
+    signal(SIGTERM, stop_handler);
+
+    mqd_t mq = mq_open(MEM_QUEUE_NAME,
+                   O_WRONLY | O_NONBLOCK);
+
+    if (mq == (mqd_t)-1) {
+        perror("mq_open");
+        return 1;
     }
-    while (1) {
+
+    while (running) {
         FILE *file = fopen("/proc/meminfo", "r");
 
         if (file == NULL) {
@@ -51,21 +67,21 @@ int main(int argc, char *argv[])
         data.swap_total = swapTotal;
         data.swap_free = swapFree;
 
-        ssize_t bytes = write(fd, &data, sizeof(data));
+        if (mq_send(mq, (const char *)&data, sizeof(data), 1) == -1) {
+            if (errno == EINTR && !running)
+                break;
 
-        if (bytes == -1) {
-            perror("write");
-            return 1;
-        }
-
-        if (bytes != sizeof(data)) {
-            fprintf(stderr, "Incomplete write\n");
-            return 1;
+            if (errno != EAGAIN) {
+                perror("mq_send");
+                mq_close(mq);
+                return 1;
+            }
         }
     
 
 
         sleep(1);
     }
+    mq_close(mq);
     return 0;
 }

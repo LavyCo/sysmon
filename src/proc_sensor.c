@@ -4,20 +4,34 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sysmon_ipc.h>
+#include <mqueue.h>
+#include <signal.h>
+#include <errno.h>
+volatile sig_atomic_t running = 1;
+
+void stop_handler(int sig)
+{
+    (void)sig;
+    running = 0;
+}
 int main(void)
 {
-    int fd = open(PROC_FIFO_PATH, O_WRONLY);
+    signal(SIGTERM, stop_handler);
 
-    if (fd == -1) {
-        perror("open FIFO");
+    mqd_t mq = mq_open(PROC_QUEUE_NAME,
+                   O_WRONLY | O_NONBLOCK);
+
+    if (mq == (mqd_t)-1) {
+        perror("mq_open");
         return 1;
     }
-    while (1) {
+
+    while (running) {
         DIR *dir = opendir("/proc");
 
         if (dir == NULL) {
             perror("opendir");
-            close(fd);
+            mq_close(mq);
             return 1;
         }
 
@@ -44,24 +58,22 @@ int main(void)
 
         data.total_procs = count;
 
-        ssize_t bytes = write(fd, &data, sizeof(data));
+        if (mq_send(mq, (const char *)&data, sizeof(data), 1) == -1) {
+            if (errno == EINTR && !running)
+                break;
 
-        if (bytes == -1) {
-            perror("write");
-            close(fd);
-            return 1;
-        }
-
-        if (bytes != sizeof(data)) {
-            fprintf(stderr, "Incomplete process data write\n");
-            close(fd);
-            return 1;
+            if (errno != EAGAIN) {
+                perror("mq_send");
+                mq_close(mq);
+                return 1;
+            }
         }
 
 
 
       
-        sleep(30);
+        sleep(1);
     }
+     mq_close(mq);
     return 0;
 }

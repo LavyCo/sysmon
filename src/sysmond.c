@@ -4,10 +4,10 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <sysmon_ipc.h>
 #include <errno.h>
 #include <string.h>
+#include <mqueue.h>
 
 volatile sig_atomic_t running = 1;
 
@@ -17,19 +17,19 @@ ProcData proc_data;
 
 
 typedef struct {
-    int fd;
+    mqd_t mq;
     void *data;
     size_t size;
     const char *name;
     pid_t pid;
     unsigned int restart_count;
-    int eof_detected;
+    unsigned int priority;
 } SensorArgs;
 
 typedef struct {
-    int mem_pipe[2];
-    int cpu_fd;
-    int proc_fd;
+    mqd_t mem_mq;
+    mqd_t cpu_mq;
+    mqd_t proc_mq;
 
     SensorArgs mem_args;
     SensorArgs cpu_args;
@@ -63,33 +63,26 @@ void read_sensor(SensorArgs *sensor)
 {
     char buffer[sensor->size];
 
-    ssize_t bytes = read(sensor->fd, buffer, sensor->size);
+    ssize_t bytes = mq_receive(sensor->mq,
+                               buffer,
+                               sensor->size,
+                               &sensor->priority);
 
     if (bytes == (ssize_t)sensor->size) {
         memcpy(sensor->data, buffer, sensor->size);
-        sensor->eof_detected = 0;
-        return;
-    }
-
-    if (bytes == 0) {
-        sensor->eof_detected = 1;
         return;
     }
 
     if (bytes == -1) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            sensor->eof_detected = 0;
-            return;
-        }
-
-        if (errno == EINTR)
+        if (errno == EAGAIN || errno == EINTR)
             return;
 
         perror(sensor->name);
         return;
     }
 
-    fprintf(stderr, "%s: incomplete data\n", sensor->name);
+    fprintf(stderr, "%s: unexpected message size\n",
+            sensor->name);
 }
 
 void check_sensor_failure(SensorArgs *sensor)
@@ -97,8 +90,7 @@ void check_sensor_failure(SensorArgs *sensor)
     int status;
     pid_t result;
 
-    if (!running || sensor->pid <= 0 ||
-    !sensor->eof_detected)
+    if (!running || sensor->pid <= 0)
         return;
 
     result = waitpid(sensor->pid, &status, WNOHANG);
@@ -121,7 +113,6 @@ void check_sensor_failure(SensorArgs *sensor)
         printf("[WATCHDOG] %s exited with code %d\n",
                sensor->name, WEXITSTATUS(status));
     }
-    sensor->eof_detected = 0;
     sensor->pid = -1;
 }
 int restart_mem_sensor(SysmonContext *ctx);
@@ -171,7 +162,9 @@ void processing(SysmonContext *ctx)
         if (!running)
             break;
 
-        printf("\n=== MEMORY (Restarts: %u) ===\n",
+        printf("\n=== MEMORY (PID: %d | Priority: %u | Restarts: %u) ===\n",
+       ctx->mem_args.pid,
+       ctx->mem_args.priority,
        ctx->mem_args.restart_count);
         printf("MemTotal: %ld kB\n", mem_data.mem_total);
         printf("MemFree: %ld kB\n", mem_data.mem_free);
@@ -180,7 +173,9 @@ void processing(SysmonContext *ctx)
         printf("SwapFree: %ld kB\n", mem_data.swap_free);
 
 
-        printf("\n=== CPU (Restarts: %u) ===\n",
+        printf("\n=== CPU (PID: %d | Priority: %u | Restarts: %u) ===\n",
+       ctx->cpu_args.pid,
+       ctx->cpu_args.priority,
        ctx->cpu_args.restart_count);
         printf("Load1: %.2f\n", cpu_data.load1);
         printf("Load5: %.2f\n", cpu_data.load5);
@@ -188,7 +183,9 @@ void processing(SysmonContext *ctx)
 
 
 
-        printf("\n=== PROCESSES (Restarts: %u) ===\n",
+        printf("\n=== PROCESSES (PID: %d | Priority: %u | Restarts: %u) ===\n",
+       ctx->proc_args.pid,
+       ctx->proc_args.priority,
        ctx->proc_args.restart_count);
         printf("Active processes: %d\n", proc_data.total_procs);
 
@@ -200,6 +197,7 @@ void processing(SysmonContext *ctx)
 void teardown(SysmonContext *ctx)
 {
     running = 0;
+
     if (ctx->mem_args.pid > 0)
         kill(ctx->mem_args.pid, SIGTERM);
 
@@ -213,22 +211,20 @@ void teardown(SysmonContext *ctx)
     wait_for_child(ctx->cpu_args.pid);
     wait_for_child(ctx->proc_args.pid);
 
-    if (ctx->mem_pipe[0] >= 0)
-        close(ctx->mem_pipe[0]);
+    if (ctx->mem_mq != (mqd_t)-1) {
+        mq_close(ctx->mem_mq);
+        mq_unlink(MEM_QUEUE_NAME);
+    }
 
-    if (ctx->mem_pipe[1] >= 0)
-        close(ctx->mem_pipe[1]);
+    if (ctx->cpu_mq != (mqd_t)-1) {
+        mq_close(ctx->cpu_mq);
+        mq_unlink(CPU_QUEUE_NAME);
+    }
 
-    if (ctx->cpu_fd >= 0)
-        close(ctx->cpu_fd);
-
-    if (ctx->proc_fd >= 0)
-        close(ctx->proc_fd);
-
-    unlink(CPU_FIFO_PATH);
-    unlink(PROC_FIFO_PATH);
-
-
+    if (ctx->proc_mq != (mqd_t)-1) {
+        mq_close(ctx->proc_mq);
+        mq_unlink(PROC_QUEUE_NAME);
+    }
 }
 int setup_signals(void)
 {
@@ -244,84 +240,66 @@ int setup_signals(void)
 
     return 0;
 }
-int create_mem_pipe(SysmonContext *ctx)
+mqd_t create_queue(const char *name, size_t size)
 {
-    char path[64];
-    int fd;
+    struct mq_attr attr = {
+        .mq_flags = 0,
+        .mq_maxmsg = MAX_MESSAGES,
+        .mq_msgsize = size,
+        .mq_curmsgs = 0
+    };
 
-    if (pipe(ctx->mem_pipe) == -1) {
-        perror("pipe");
-        return 1;
+    if (mq_unlink(name) == -1 && errno != ENOENT) {
+        perror("mq_unlink");
+        return (mqd_t)-1;
     }
 
-    snprintf(path, sizeof(path),
-             "/proc/self/fd/%d", ctx->mem_pipe[0]);
+    mqd_t mq = mq_open(name,
+                       O_CREAT | O_RDONLY | O_NONBLOCK,
+                       0666, &attr);
 
-    fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (mq == (mqd_t)-1)
+        perror("mq_open");
 
-    if (fd == -1) {
-        perror("open memory pipe");
-
-        close(ctx->mem_pipe[0]);
-        close(ctx->mem_pipe[1]);
-
-        ctx->mem_pipe[0] = -1;
-        ctx->mem_pipe[1] = -1;
-
-        return 1;
-    }
-
-    close(ctx->mem_pipe[0]);
-    ctx->mem_pipe[0] = fd;
-
-    return 0;
+    return mq;
 }
 
 int create_ipc(SysmonContext *ctx)
 {
-    if (create_mem_pipe(ctx) != 0)
+    ctx->mem_mq = create_queue(MEM_QUEUE_NAME,
+                               sizeof(MemData));
+
+    if (ctx->mem_mq == (mqd_t)-1)
         return 1;
 
-    if (unlink(CPU_FIFO_PATH) == -1 && errno != ENOENT) {
-        perror("unlink CPU");
-        return 1;
-    }
+    ctx->cpu_mq = create_queue(CPU_QUEUE_NAME,
+                               sizeof(CpuData));
 
-    if (mkfifo(CPU_FIFO_PATH, 0666) == -1) {
-        perror("mkfifo CPU");
+    if (ctx->cpu_mq == (mqd_t)-1)
         return 1;
-    }
 
-    if (unlink(PROC_FIFO_PATH) == -1 && errno != ENOENT) {
-        perror("unlink PROC");
-        return 1;
-    }
+    ctx->proc_mq = create_queue(PROC_QUEUE_NAME,
+                                sizeof(ProcData));
 
-    if (mkfifo(PROC_FIFO_PATH, 0666) == -1) {
-        perror("mkfifo PROC");
+    if (ctx->proc_mq == (mqd_t)-1)
         return 1;
-    }
 
     return 0;
 }
 void close_unused_fds(SysmonContext *ctx)
 {
-    if (ctx->mem_pipe[0] >= 0)
-        close(ctx->mem_pipe[0]);
+    if (ctx->mem_mq != (mqd_t)-1)
+        mq_close(ctx->mem_mq);
 
-    if (ctx->cpu_fd >= 0)
-        close(ctx->cpu_fd);
+    if (ctx->cpu_mq != (mqd_t)-1)
+        mq_close(ctx->cpu_mq);
 
-    if (ctx->proc_fd >= 0)
-        close(ctx->proc_fd);
+    if (ctx->proc_mq != (mqd_t)-1)
+        mq_close(ctx->proc_mq);
 }
 int start_mem_sensor(SysmonContext *ctx)
 {
-    char fd_str[20];
-    snprintf(fd_str, sizeof(fd_str), "%d",
-             ctx->mem_pipe[1]);
-
-    char *args[] = {"mem_sensor", fd_str, NULL};
+    char *args[] = {"mem_sensor", NULL};
     extern char **environ;
 
     ctx->mem_args.pid = fork();
@@ -341,9 +319,6 @@ int start_mem_sensor(SysmonContext *ctx)
         _exit(1);
     }
 
-    close(ctx->mem_pipe[1]);
-    ctx->mem_pipe[1] = -1;
-
     return 0;
 }
 int start_cpu_sensor(SysmonContext *ctx)
@@ -360,9 +335,6 @@ int start_cpu_sensor(SysmonContext *ctx)
 
     if (ctx->cpu_args.pid == 0) {
         close_unused_fds(ctx);
-
-        if (ctx->mem_pipe[1] >= 0)
-            close(ctx->mem_pipe[1]);
 
         execve("./bin/cpu_sensor", args, environ);
 
@@ -388,8 +360,6 @@ int start_proc_sensor(SysmonContext *ctx)
     if (ctx->proc_args.pid == 0) {
         close_unused_fds(ctx);
 
-        if (ctx->mem_pipe[1] >= 0)
-            close(ctx->mem_pipe[1]);
 
         execve("./bin/proc_sensor", args, environ);
 
@@ -400,70 +370,35 @@ int start_proc_sensor(SysmonContext *ctx)
 
     return 0;
 }
-int open_fifos(SysmonContext *ctx)
-{
-    ctx->cpu_fd = open(CPU_FIFO_PATH, O_RDONLY | O_NONBLOCK);
 
-    if (ctx->cpu_fd == -1) {
-        perror("open CPU FIFO");
-        return 1;
-    }
-
-    ctx->proc_fd = open(PROC_FIFO_PATH, O_RDONLY | O_NONBLOCK);
-
-    if (ctx->proc_fd == -1) {
-        perror("open PROC FIFO");
-        return 1;
-    }
-
-    return 0;
-}
 void setup_sensor_args(SysmonContext *ctx)
 {
     ctx->mem_args = (SensorArgs){
-        ctx->mem_pipe[0], &mem_data,
+        ctx->mem_mq, &mem_data,
         sizeof(mem_data), "memory",
         ctx->mem_args.pid, 0, 0
     };
 
     ctx->cpu_args = (SensorArgs){
-        ctx->cpu_fd, &cpu_data,
+        ctx->cpu_mq, &cpu_data,
         sizeof(cpu_data), "CPU",
         ctx->cpu_args.pid, 0, 0
     };
 
     ctx->proc_args = (SensorArgs){
-        ctx->proc_fd, &proc_data,
+        ctx->proc_mq, &proc_data,
         sizeof(proc_data), "processes",
         ctx->proc_args.pid, 0, 0
     };
 }
 
-void cleanup_mem_sensor(SysmonContext *ctx)
-{
-    if (ctx->mem_pipe[0] >= 0) {
-        close(ctx->mem_pipe[0]);
-        ctx->mem_pipe[0] = -1;
-    }
-
-    ctx->mem_args.fd = -1;
-}
-
-
 int restart_mem_sensor(SysmonContext *ctx)
 {
-    cleanup_mem_sensor(ctx);
-
     if (!running)
-        return 1;
-
-    if (create_mem_pipe(ctx) != 0)
         return 1;
 
     if (start_mem_sensor(ctx) != 0)
         return 1;
-
-    ctx->mem_args.fd = ctx->mem_pipe[0];
 
     ctx->mem_args.restart_count++;
 
@@ -511,27 +446,28 @@ int init(SysmonContext *ctx)
     if (setup_signals() != 0)
         return 1;
 
-     if (create_ipc(ctx) != 0)
+    if (create_ipc(ctx) != 0)
         return 1;
+
     if (start_mem_sensor(ctx) != 0)
         return 1;
+
     if (start_cpu_sensor(ctx) != 0)
         return 1;
+
     if (start_proc_sensor(ctx) != 0)
         return 1;
-    if (open_fifos(ctx) != 0)
-        return 1;
-    setup_sensor_args(ctx);
 
+    setup_sensor_args(ctx);
 
     return 0;
 }
 int main(void)
 {
     SysmonContext ctx = {
-        .mem_pipe = {-1, -1},
-        .cpu_fd = -1,
-        .proc_fd = -1,
+        .mem_mq = (mqd_t)-1,
+        .cpu_mq = (mqd_t)-1,
+        .proc_mq = (mqd_t)-1,
     };
 
     int ret = init(&ctx);
